@@ -150,8 +150,68 @@ std::string ValuesStore::get_value(json_t * root, const std::string & path, Valu
 /// @param root a pointer to the parsed json tree
 /// @param storage a reference to the temporary storage
 ///
+/// Extract values for a static (manual, non-LACP) LAG with name lag_name,
+/// from the parsed json tree with root, to the temporary storage.
+/// Static LAGs use a non-LACP libteam runner (e.g. loadbalance) whose state
+/// dump does not carry the LACP runner fields, so a reduced set is mirrored.
+///
+void ValuesStore::extract_values_static(const std::string & lag_name, json_t * root, HashOfRecords & storage)
+{
+
+    const std::string key = "LAG_TABLE|" + lag_name;
+    Records lag_values;
+
+    for (const auto & p: m_lag_static_paths)
+    {
+        const auto & path = p.first;
+        const auto & type = p.second;
+        const auto & value = get_value(root, path, type);
+        lag_values.emplace(path, value);
+    }
+    storage.emplace(key, lag_values);
+
+    const auto & ports = get_ports(root);
+    for (const auto & port: ports)
+    {
+        const std::string key = "LAG_MEMBER_TABLE|" + lag_name + "|" + port;
+        Records member_values;
+        for (const auto & p: m_member_static_paths)
+        {
+            const auto & path = p.first;
+            const auto & type = p.second;
+            const std::string full_path = "ports." + port + "." + path;
+            try
+            {
+                const auto & value = get_value(root, full_path, type);
+                member_values.emplace(path, value);
+            }
+            catch (const std::exception & e)
+            {
+                // A missing optional member value (e.g. no link watch)
+                // must not take down the STATE_DB mirror of all LAGs.
+                SWSS_LOG_WARN("Skip missing static LAG member value '%s' of %s: %s",
+                        full_path.c_str(), port.c_str(), e.what());
+            }
+        }
+        storage.emplace(key, member_values);
+    }
+
+    return;
+}
+
+///
 void ValuesStore::extract_values(const std::string & lag_name, json_t * root, HashOfRecords & storage)
 {
+
+    // Static (manual) LAGs use a non-LACP libteam runner; their state dump
+    // does not contain the LACP runner fields, so extract a reduced set.
+    const std::string runner_name =
+            get_value(root, "setup.runner_name", ValuesStore::json_type::string);
+    if (runner_name != "lacp")
+    {
+        extract_values_static(lag_name, root, storage);
+        return;
+    }
 
     const std::string key = "LAG_TABLE|" + lag_name;
     Records lag_values;
