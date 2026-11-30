@@ -979,15 +979,21 @@ task_process_status TeamMgr::addLagMember(const string &lag, const string &membe
     // teamdctl <port_channel_name> port add <member>;
     cmd << IP_CMD << " link set dev " << shellquote(member) << " down; ";
     cmd << TEAMDCTL_CMD << " " << shellquote(lag) << " port config update " << shellquote(member) << " '{";
+    bool first = true;
     if (lag_type == "lacp")
     {
         cmd << "\"lacp_key\":" << keyId;
+        first = false;
         if (port_priority >= 0)
         {
             cmd << ",\"lacp_prio\":" << port_priority;
         }
     }
-    cmd << ",\"link_watch\": {\"name\": \"ethtool\"} }'; ";
+    if (!first)
+    {
+        cmd << ",";
+    }
+    cmd << "\"link_watch\": {\"name\": \"ethtool\"} }'; ";
     cmd << TEAMDCTL_CMD << " " << shellquote(lag) << " port add " << shellquote(member);
 
     if (exec(cmd.str(), res) != 0)

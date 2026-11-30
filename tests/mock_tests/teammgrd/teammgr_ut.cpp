@@ -125,7 +125,12 @@ int cb(const std::string &cmd, std::string &stdout)
     if (port_add_pos != std::string::npos &&
             cmd.find("port add") == port_add_pos)
     {
+        // The port name is shell-quoted in the command
         std::string port = cmd.substr(port_add_pos + std::string("port add ").size());
+        if (port.size() >= 2 && port.front() == '"' && port.back() == '"')
+        {
+            port = port.substr(1, port.size() - 2);
+        }
         mockEnslavedPorts["/sys/class/net/" + port + "/master"] = true;
     }
     if (cmd.find("/usr/bin/teamd -r -t PortChannel382") != std::string::npos)
@@ -326,6 +331,28 @@ namespace teammgr_ut
         EXPECT_EQ(mockCallArgs.front().find("\"active\""), std::string::npos);
         EXPECT_EQ(mockCallArgs.front().find("fallback"), std::string::npos);
         EXPECT_EQ(mockCallArgs.front().find("fast_rate"), std::string::npos);
+
+        // A static member is enslaved with a well-formed port config that
+        // carries no LACP fields.
+        swss::Table cfg_lag_member_table = swss::Table(m_config_db.get(), CFG_LAG_MEMBER_TABLE_NAME);
+        cfg_lag_member_table.set("PortChannel1|Ethernet0", { { "NULL", "NULL" } });
+        swss::Table state_port_table = swss::Table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        state_port_table.set("Ethernet0", { { "state", "ok" } });
+        teammgr.addExistingData(&cfg_lag_member_table);
+        teammgr.addExistingData(&state_port_table);
+        teammgr.doTask();
+        std::string member_cmd;
+        for (auto cmd : mockCallArgs)
+        {
+            if (cmd.find("port add") != std::string::npos)
+            {
+                member_cmd = cmd;
+            }
+        }
+        EXPECT_NE(member_cmd.find("port config update \"Ethernet0\" '{\"link_watch\""), std::string::npos);
+        EXPECT_EQ(member_cmd.find("lacp_key"), std::string::npos);
+        EXPECT_EQ(member_cmd.find("lacp_prio"), std::string::npos);
+        EXPECT_NE(member_cmd.find("port add \"Ethernet0\""), std::string::npos);
     }
 
     TEST_F(TeamMgrTest, testAddLagWithPassiveModeAndSystemPriority)
@@ -447,14 +474,14 @@ namespace teammgr_ut
                 port_add_count++;
                 // Only the first member may be added; it carries the
                 // configured port priority in the port config.
-                EXPECT_NE(cmd.find("port add Ethernet0"), std::string::npos);
+                EXPECT_NE(cmd.find("port add \"Ethernet0\""), std::string::npos);
                 EXPECT_NE(cmd.find("\"lacp_prio\":64"), std::string::npos);
             }
         }
         ASSERT_EQ(port_add_count, 1);
         for (auto cmd : mockCallArgs)
         {
-            EXPECT_EQ(cmd.find("port add Ethernet4"), std::string::npos);
+            EXPECT_EQ(cmd.find("port add \"Ethernet4\""), std::string::npos);
         }
     }
 }
