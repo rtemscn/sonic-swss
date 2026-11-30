@@ -14,6 +14,14 @@ namespace swss {
 class TeamMgr : public Orch
 {
 public:
+    /* Documented SKU capability constant (N4): the maximum number of member
+     * ports a PortChannel may hold on the single-ASIC box SKUs this platform
+     * ships (S5232 / Z9100 / TL10 class). It is used as the effective member
+     * limit when PORTCHANNEL.max_members is not configured; a configured
+     * max_members may never exceed it. A per-ASIC SAI read-back (N4b) will
+     * replace this constant later. */
+    static constexpr uint16_t LAG_SKU_MAX_MEMBERS = 64;
+
     TeamMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *staDb,
             const std::vector<TableConnector> &tables);
 
@@ -41,10 +49,13 @@ private:
     void doLagMemberTask(Consumer &consumer);
     void doPortUpdateTask(Consumer &consumer);
 
-    task_process_status addLag(const std::string &alias, int min_links, bool fall_back, bool fast_rate);
+    task_process_status addLag(const std::string &alias, int min_links, bool fall_back, bool fast_rate,
+                               bool is_static, bool lacp_active, int system_priority);
     bool removeLag(const std::string &alias);
     task_process_status addLagMember(const std::string &lag, const std::string &member);
     bool removeLagMember(const std::string &lag, const std::string &member);
+
+    static bool parseU16(const std::string &value, int &result);
 
     bool setLagAdminStatus(const std::string &alias, const std::string &admin_status);
     bool setLagMtu(const std::string &alias, const std::string &mtu);

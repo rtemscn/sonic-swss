@@ -252,6 +252,10 @@ void TeamMgr::doLagTask(Consumer &consumer)
             string mtu = DEFAULT_MTU_STR;
             string learn_mode;
             string tpid;
+            string lag_type;
+            string lacp_mode;
+            string system_priority;
+            string max_members;
 
             for (auto i : kfvFieldsValues(t))
             {
@@ -267,6 +271,26 @@ void TeamMgr::doLagTask(Consumer &consumer)
                     fallback = fvValue(i) == "true";
                     SWSS_LOG_INFO("Get fallback option %s",
                             fallback ? "true" : "false");
+                }
+                else if (fvField(i) == "lag_type")
+                {
+                    lag_type = fvValue(i);
+                    SWSS_LOG_INFO("Get lag_type %s", lag_type.c_str());
+                }
+                else if (fvField(i) == "lacp_mode")
+                {
+                    lacp_mode = fvValue(i);
+                    SWSS_LOG_INFO("Get lacp_mode %s", lacp_mode.c_str());
+                }
+                else if (fvField(i) == "system_priority")
+                {
+                    system_priority = fvValue(i);
+                    SWSS_LOG_INFO("Get system_priority %s", system_priority.c_str());
+                }
+                else if (fvField(i) == "max_members")
+                {
+                    max_members = fvValue(i);
+                    SWSS_LOG_INFO("Get max_members %s", max_members.c_str());
                 }
                 else if (fvField(i) == "admin_status")
                 {
@@ -298,9 +322,97 @@ void TeamMgr::doLagTask(Consumer &consumer)
                 }
             }
 
+            // Validate the LAG type, LACP mode, priorities and member limit.
+            // Invalid or mutually exclusive combinations are rejected and the
+            // entry is dropped instead of starting teamd with a broken setup.
+            bool is_static = false;
+            bool lacp_active = true;
+            int sys_prio = -1;
+            int max_mem = -1;
+            bool cfg_valid = true;
+
+            if (!lag_type.empty() && lag_type != "lacp" && lag_type != "static")
+            {
+                SWSS_LOG_ERROR("Port channel %s has invalid lag_type %s, expected lacp|static",
+                        alias.c_str(), lag_type.c_str());
+                cfg_valid = false;
+            }
+            else if (lag_type == "static")
+            {
+                is_static = true;
+                if (fallback)
+                {
+                    SWSS_LOG_ERROR("Port channel %s: fallback is not allowed with lag_type static",
+                            alias.c_str());
+                    cfg_valid = false;
+                }
+                if (fast_rate)
+                {
+                    SWSS_LOG_ERROR("Port channel %s: fast_rate is not allowed with lag_type static",
+                            alias.c_str());
+                    cfg_valid = false;
+                }
+                if (!lacp_mode.empty())
+                {
+                    SWSS_LOG_ERROR("Port channel %s: lacp_mode is not allowed with lag_type static",
+                            alias.c_str());
+                    cfg_valid = false;
+                }
+                if (!system_priority.empty())
+                {
+                    SWSS_LOG_ERROR("Port channel %s: system_priority is not allowed with lag_type static",
+                            alias.c_str());
+                    cfg_valid = false;
+                }
+            }
+            if (!lacp_mode.empty() && lacp_mode != "active" && lacp_mode != "passive")
+            {
+                SWSS_LOG_ERROR("Port channel %s has invalid lacp_mode %s, expected active|passive",
+                        alias.c_str(), lacp_mode.c_str());
+                cfg_valid = false;
+            }
+            else if (lacp_mode == "passive")
+            {
+                lacp_active = false;
+            }
+            if (!system_priority.empty() && !parseU16(system_priority, sys_prio))
+            {
+                SWSS_LOG_ERROR("Port channel %s has invalid system_priority %s, expected 0-65535",
+                        alias.c_str(), system_priority.c_str());
+                cfg_valid = false;
+            }
+            if (!max_members.empty() && !parseU16(max_members, max_mem))
+            {
+                SWSS_LOG_ERROR("Port channel %s has invalid max_members %s, expected 1-64",
+                        alias.c_str(), max_members.c_str());
+                cfg_valid = false;
+            }
+            if (max_mem >= 0)
+            {
+                if (max_mem < 1 || max_mem > LAG_SKU_MAX_MEMBERS)
+                {
+                    SWSS_LOG_ERROR("Port channel %s max_members %d is out of range 1-%d",
+                            alias.c_str(), max_mem, LAG_SKU_MAX_MEMBERS);
+                    cfg_valid = false;
+                }
+                else if (min_links > max_mem)
+                {
+                    SWSS_LOG_ERROR("Port channel %s min_links %d exceeds max_members %d",
+                            alias.c_str(), min_links, max_mem);
+                    cfg_valid = false;
+                }
+            }
+            if (!cfg_valid)
+            {
+                SWSS_LOG_ERROR("Rejecting port channel %s due to invalid LAG configuration",
+                        alias.c_str());
+                it = consumer.m_toSync.erase(it);
+                continue;
+            }
+
             if (m_lagList.find(alias) == m_lagList.end())
             {
-                if (addLag(alias, min_links, fallback, fast_rate) == task_need_retry)
+                if (addLag(alias, min_links, fallback, fast_rate, is_static, lacp_active, sys_prio) == task_need_retry)
                 {
                     // If LAG creation fails, we need to clean up any potentially orphaned teamd processes
                     removeLag(alias);
@@ -561,7 +673,26 @@ bool TeamMgr::setLagLearnMode(const string &alias, const string &learn_mode)
     return true;
 }
 
-task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fallback, bool fast_rate)
+bool TeamMgr::parseU16(const string &value, int &result)
+{
+    try
+    {
+        int parsed = stoi(value);
+        if (parsed < 0 || parsed > 65535)
+        {
+            return false;
+        }
+        result = parsed;
+        return true;
+    }
+    catch (const exception &e)
+    {
+        return false;
+    }
+}
+
+task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fallback, bool fast_rate,
+                                    bool is_static, bool lacp_active, int system_priority)
 {
     SWSS_LOG_ENTER();
 
@@ -604,15 +735,30 @@ task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fal
 
     conf << "'{\"device\":\"" << alias << "\","
          << "\"hwaddr\":\"" << mac_boot.to_string() << "\","
-         << "\"runner\":{"
-         << "\"active\":true,"
-         << "\"name\":\"lacp\"";
+         << "\"runner\":{";
+
+    if (is_static)
+    {
+        // Manual bundling without LACP: the libteam loadbalance runner
+        // forwards on any up port, no negotiation.
+        conf << "\"name\":\"loadbalance\"";
+    }
+    else
+    {
+        conf << "\"active\":" << (lacp_active ? "true" : "false")
+             << ",\"name\":\"lacp\"";
+        if (system_priority >= 0)
+        {
+            conf << ",\"sys_prio\":" << system_priority;
+        }
+    }
 
     if (min_links != 0)
     {
         conf << ",\"min_ports\":" << min_links;
     }
 
+    // The LACP-only runner options; rejected earlier for static LAGs.
     if (fallback)
     {
         conf << ",\"fallback\":true";
@@ -751,19 +897,97 @@ task_process_status TeamMgr::addLagMember(const string &lag, const string &membe
         return task_ignore;
     }
 
+    // Enforce the member limit: effective_max is the configured
+    // PORTCHANNEL.max_members (bounded by the SKU capability constant), or
+    // the SKU capability constant when max_members is not configured. Only
+    // members actually enslaved into this PortChannel are counted, so a
+    // (re)loaded configuration that is over-subscribed keeps its first
+    // effective_max members instead of rejecting all of them.
+    {
+        int effective_max = LAG_SKU_MAX_MEMBERS;
+
+        vector<FieldValueTuple> lag_fvs;
+        m_cfgLagTable.get(lag, lag_fvs);
+        for (auto &fv : lag_fvs)
+        {
+            if (fv.first == "max_members")
+            {
+                int user_max = 0;
+                if (parseU16(fv.second, user_max) && user_max >= 1)
+                {
+                    effective_max = min(user_max, (int)LAG_SKU_MAX_MEMBERS);
+                }
+            }
+        }
+
+        int member_count = 0;
+        vector<string> keys;
+        m_cfgLagMemberTable.getKeys(keys);
+        for (auto key : keys)
+        {
+            auto tokens = tokenize(key, config_db_key_delimiter);
+            if (tokens.size() == 2 && tokens[0] == lag && tokens[1] != member &&
+                    isPortEnslaved(tokens[1]))
+            {
+                member_count++;
+            }
+        }
+
+        if (member_count >= effective_max)
+        {
+            SWSS_LOG_ERROR("Rejecting member %s for port channel %s: "
+                    "member count %d has reached the maximum of %d",
+                    member.c_str(), lag.c_str(), member_count, effective_max);
+            return task_failed;
+        }
+    }
+
+    // LACP-only member options (lacp_key / lacp_prio) are only meaningful
+    // for lacp LAGs; skip them for static (manual) bundling.
+    string lag_type = "lacp";
+    vector<FieldValueTuple> lag_fvs;
+    m_cfgLagTable.get(lag, lag_fvs);
+    for (auto &fv : lag_fvs)
+    {
+        if (fv.first == "lag_type" && fv.second == "static")
+        {
+            lag_type = "static";
+        }
+    }
+
+    int port_priority = -1;
+    {
+        vector<FieldValueTuple> member_fvs;
+        m_cfgLagMemberTable.get(lag + config_db_key_delimiter + member, member_fvs);
+        for (auto &fv : member_fvs)
+        {
+            if (fv.first == "port_priority")
+            {
+                port_priority = -1;
+                parseU16(fv.second, port_priority);
+            }
+        }
+    }
+
     uint16_t keyId = generateLacpKey(lag);
     cmd.str("");
     cmd.clear();
 
     // Set admin down LAG member (required by teamd) and enslave it
     // ip link set dev <member> down;
-    // teamdctl <port_channel_name> port config update <member> { "lacp_key": <lacp_key>, "link_watch": { "name": "ethtool" } };
+    // teamdctl <port_channel_name> port config update <member> { "lacp_key": <lacp_key>, "lacp_prio": <port_priority>, "link_watch": { "name": "ethtool" } };
     // teamdctl <port_channel_name> port add <member>;
     cmd << IP_CMD << " link set dev " << shellquote(member) << " down; ";
-    cmd << TEAMDCTL_CMD << " " << shellquote(lag) << " port config update " << shellquote(member)
-        << " '{\"lacp_key\":"
-        << keyId
-        << ",\"link_watch\": {\"name\": \"ethtool\"} }'; ";
+    cmd << TEAMDCTL_CMD << " " << shellquote(lag) << " port config update " << shellquote(member) << " '{";
+    if (lag_type == "lacp")
+    {
+        cmd << "\"lacp_key\":" << keyId;
+        if (port_priority >= 0)
+        {
+            cmd << ",\"lacp_prio\":" << port_priority;
+        }
+    }
+    cmd << ",\"link_watch\": {\"name\": \"ethtool\"} }'; ";
     cmd << TEAMDCTL_CMD << " " << shellquote(lag) << " port add " << shellquote(member);
 
     if (exec(cmd.str(), res) != 0)

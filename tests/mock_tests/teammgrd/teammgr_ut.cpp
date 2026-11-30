@@ -2,14 +2,17 @@
 #include "../mock_table.h"
 #include "teammgr.h"
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 extern int (*callback)(const std::string &cmd, std::string &stdout);
 extern std::vector<std::string> mockCallArgs;
 static std::vector< std::pair<pid_t, int> > mockKillCommands;
 static std::map<std::string, std::FILE*> pidFiles;
+static std::map<std::string, bool> mockEnslavedPorts;
 
 static int (*callback_kill)(pid_t pid, int sig) = NULL;
 static std::pair<bool, FILE*> (*callback_fopen)(const char *pathname, const char *mode) = NULL;
+static int (*callback_lstat)(const char *path, struct stat *buf) = NULL;
 
 static int cb_kill(pid_t pid, int sig)
 {
@@ -88,9 +91,43 @@ FILE* fopen64(const char *pathname, const char *mode)
     return realfunc(pathname, mode);
 }
 
+static int cb_lstat(const char *path, struct stat *buf)
+{
+    auto enslaved = mockEnslavedPorts.find(path);
+    if (enslaved != mockEnslavedPorts.end() && enslaved->second)
+    {
+        memset(buf, 0, sizeof(struct stat));
+        buf->st_mode = S_IFLNK;
+        return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+int lstat(const char *path, struct stat *buf)
+{
+    if (callback_lstat)
+    {
+        return callback_lstat(path, buf);
+    }
+    int (*realfunc)(const char *, struct stat *) =
+        (int (*)(const char *, struct stat *))(dlsym (RTLD_NEXT, "lstat"));
+    return realfunc(path, buf);
+}
+
 int cb(const std::string &cmd, std::string &stdout)
 {
     mockCallArgs.push_back(cmd);
+
+    // Model the kernel enslaving the member when 'teamdctl ... port add'
+    // succeeds, so later member limit checks see the current membership.
+    size_t port_add_pos = cmd.rfind("port add ");
+    if (port_add_pos != std::string::npos &&
+            cmd.find("port add") == port_add_pos)
+    {
+        std::string port = cmd.substr(port_add_pos + std::string("port add ").size());
+        mockEnslavedPorts["/sys/class/net/" + port + "/master"] = true;
+    }
     if (cmd.find("/usr/bin/teamd -r -t PortChannel382") != std::string::npos)
     {
         mkdir("/var/run/teamd", 0755);
@@ -166,9 +203,11 @@ namespace teammgr_ut
             mockCallArgs.clear();
             mockKillCommands.clear();
             pidFiles.clear();
+            mockEnslavedPorts.clear();
             callback = cb;
             callback_kill = cb_kill;
             callback_fopen = cb_fopen;
+            callback_lstat = cb_lstat;
         }
 
         virtual void TearDown() override
@@ -176,6 +215,7 @@ namespace teammgr_ut
             callback = NULL;
             callback_kill = NULL;
             callback_fopen = NULL;
+            callback_lstat = NULL;
         }
     };
 
@@ -268,5 +308,153 @@ namespace teammgr_ut
         std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
         EXPECT_EQ(mockKillCommands.size(), 0);
         EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(end - begin).count(), 200);
+    }
+
+    TEST_F(TeamMgrTest, testAddStaticLagUsesLoadbalanceRunner)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel1", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lag_type", "static" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_EQ(mockCallArgs.size(), 3);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel1"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"name\":\"loadbalance\""), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("\"name\":\"lacp\""), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("\"active\""), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("fallback"), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("fast_rate"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagWithPassiveModeAndSystemPriority)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel2", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_mode", "passive" },
+                                            { "system_priority", "100" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_EQ(mockCallArgs.size(), 3);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel2"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"name\":\"lacp\""), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"active\":false"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"sys_prio\":100"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagDefaultsKeptForUnchangedConfig)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel3", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "min_links", "2" },
+                                            { "fast_rate", "true" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_EQ(mockCallArgs.size(), 3);
+        EXPECT_NE(mockCallArgs.front().find("/usr/bin/teamd -r -t PortChannel3"), std::string::npos);
+        // Default lacp+active JSON is unchanged.
+        EXPECT_NE(mockCallArgs.front().find("\"active\":true,\"name\":\"lacp\""), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"min_ports\":2"), std::string::npos);
+        EXPECT_NE(mockCallArgs.front().find("\"fast_rate\":true"), std::string::npos);
+        EXPECT_EQ(mockCallArgs.front().find("sys_prio"), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testStaticLagRejectsLacpOnlyParams)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel4", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lag_type", "static" },
+                                            { "fallback", "true" } });
+        cfg_lag_table.set("PortChannel5", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lag_type", "static" },
+                                            { "fast_rate", "true" } });
+        cfg_lag_table.set("PortChannel6", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lag_type", "static" },
+                                            { "lacp_mode", "passive" } });
+        cfg_lag_table.set("PortChannel7", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lag_type", "static" },
+                                            { "system_priority", "100" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_EQ(mockCallArgs.size(), 0);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagRejectsInvalidLagFields)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel8", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lag_type", "on" } });
+        cfg_lag_table.set("PortChannel9", { { "admin_status", "up" },
+                                            { "mtu", "9100" },
+                                            { "lacp_mode", "fast" } });
+        cfg_lag_table.set("PortChannel10", { { "admin_status", "up" },
+                                             { "mtu", "9100" },
+                                             { "system_priority", "99999" } });
+        cfg_lag_table.set("PortChannel11", { { "admin_status", "up" },
+                                             { "mtu", "9100" },
+                                             { "system_priority", "abc" } });
+        cfg_lag_table.set("PortChannel12", { { "admin_status", "up" },
+                                             { "mtu", "9100" },
+                                             { "max_members", "128" } });
+        cfg_lag_table.set("PortChannel13", { { "admin_status", "up" },
+                                             { "mtu", "9100" },
+                                             { "max_members", "1" },
+                                             { "min_links", "2" } });
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_EQ(mockCallArgs.size(), 0);
+    }
+
+    TEST_F(TeamMgrTest, testAddLagMemberRespectsMaxMembers)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table = swss::Table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel14", { { "admin_status", "up" },
+                                             { "mtu", "9100" },
+                                             { "max_members", "1" } });
+        swss::Table cfg_lag_member_table = swss::Table(m_config_db.get(), CFG_LAG_MEMBER_TABLE_NAME);
+        cfg_lag_member_table.set("PortChannel14|Ethernet0", { { "port_priority", "64" } });
+        cfg_lag_member_table.set("PortChannel14|Ethernet4", { { "NULL", "NULL" } });
+
+        swss::Table state_port_table = swss::Table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        state_port_table.set("Ethernet0", { { "state", "ok" } });
+        state_port_table.set("Ethernet4", { { "state", "ok" } });
+        swss::Table state_lag_table = swss::Table(m_state_db.get(), STATE_LAG_TABLE_NAME);
+        state_lag_table.set("PortChannel14", { { "state", "ok" } });
+
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.addExistingData(&cfg_lag_member_table);
+        teammgr.addExistingData(&state_port_table);
+        teammgr.doTask();
+
+        int port_add_count = 0;
+        for (auto cmd : mockCallArgs)
+        {
+            if (cmd.find("port add") != std::string::npos)
+            {
+                port_add_count++;
+                // Only the first member may be added; it carries the
+                // configured port priority in the port config.
+                EXPECT_NE(cmd.find("port add Ethernet0"), std::string::npos);
+                EXPECT_NE(cmd.find("\"lacp_prio\":64"), std::string::npos);
+            }
+        }
+        ASSERT_EQ(port_add_count, 1);
+        for (auto cmd : mockCallArgs)
+        {
+            EXPECT_EQ(cmd.find("port add Ethernet4"), std::string::npos);
+        }
     }
 }
